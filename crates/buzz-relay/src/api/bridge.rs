@@ -1080,7 +1080,25 @@ pub async fn query_events(
         match filter_events {
             Ok(stored_events) => {
                 for se in stored_events {
-                    if !event_in_accessible_channel(&se, &accessible_channels) {
+                    // Anonymous public-repo read carve (flag-gated, OFF by
+                    // default). Under `git_public_read`, repo-announcement
+                    // (30617) and repo-state (30618) events bypass the
+                    // per-event channel-visibility check. Both kinds are
+                    // global-only and carry no channel-scoped data, so this
+                    // fixes repos published with a non-NULL `channel_id` while
+                    // being a no-op for channel-less repos (which
+                    // `event_in_accessible_channel` already admits). Scope is
+                    // deliberately tight: ONLY these two kinds, ONLY under the
+                    // flag — every other kind still requires channel
+                    // accessibility, and the community boundary
+                    // (`get_accessible_channel_ids`) is untouched.
+                    let event_kind = se.event.kind.as_u16() as u32;
+                    let public_repo_read_carve = state.config.git_public_read
+                        && (event_kind == buzz_core::kind::KIND_GIT_REPO_ANNOUNCEMENT
+                            || event_kind == buzz_core::kind::KIND_GIT_REPO_STATE);
+                    if !public_repo_read_carve
+                        && !event_in_accessible_channel(&se, &accessible_channels)
+                    {
                         continue;
                     }
                     if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se) {

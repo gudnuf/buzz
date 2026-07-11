@@ -7,6 +7,8 @@
 
 import { generateSecretKey, finalizeEvent } from "nostr-tools/pure";
 import { makeAuthEvent } from "nostr-tools/nip42";
+import { relayHttpBaseUrl } from "./relay-url";
+import { makeNip98AuthHeader } from "./nip98";
 
 export interface NostrFilter {
   ids?: string[];
@@ -155,4 +157,37 @@ export function queryEvents(
       }
     });
   });
+}
+
+/**
+ * Query events over the relay's HTTP `POST /query` bridge instead of the
+ * WebSocket.
+ *
+ * Used for anonymous, logged-out browsing (e.g. repo listings): the WS REQ
+ * path is gated behind NIP-42 relay-membership AUTH and 403s a non-member,
+ * whereas the HTTP `/query` bridge honors the flag-gated anonymous
+ * public-repo read bypass on the relay. Authenticates with a fresh NIP-98
+ * event per call (signed with the session's ephemeral key), so the relay's
+ * NIP-98 replay guard sees a new event id.
+ *
+ * Returns the same `NostrEvent[]` shape as {@link queryEvents}, so callers are
+ * drop-in.
+ */
+export async function queryEventsHttp(
+  filter: NostrFilter,
+): Promise<NostrEvent[]> {
+  const url = `${relayHttpBaseUrl()}/query`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: makeNip98AuthHeader(url, "POST"),
+    },
+    body: JSON.stringify([filter]),
+  });
+  if (!res.ok) {
+    throw new Error(`Relay /query failed: ${res.status} ${res.statusText}`);
+  }
+  const events = (await res.json()) as NostrEvent[];
+  return Array.isArray(events) ? events : [];
 }
