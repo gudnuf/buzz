@@ -279,6 +279,34 @@ fn json_filter_is_public_repo_read_only(filter: &Value) -> bool {
     }
 }
 
+/// Whether the anonymous public-repo READ carve should pin a catchall query to
+/// community-global (channel-less) rows by setting [`buzz_db::EventQuery::global_only`].
+///
+/// Returns `true` only when ALL hold:
+/// 1. `skip` — the request took the flag-gated anon repo-read bypass
+///    (`git_public_read` on AND [`body_is_public_repo_read_only`]); `false`
+///    otherwise, so the carve is fully inert unless the flag is on.
+/// 2. The query is not already channel-scoped (`global_only` and `channel_id`
+///    are mutually exclusive in [`buzz_db::event::query_events`]; a member's
+///    `#h`-scoped repo filter keeps its own scope).
+/// 3. Every requested kind is a public repo kind {30617, 30618}.
+///
+/// When set, the emitted WHERE becomes exactly `community_id = $tenant AND kind
+/// IN (30617,30618) AND channel_id IS NULL AND deleted_at IS NULL`: channel-scoped
+/// repo events (`channel_id IS NOT NULL`) are never fetched, so repo content
+/// published inside a channel stays gated. Independently triple-scoped —
+/// kind ∈ {30617,30618} ∧ channel_id IS NULL ∧ community_id = $tenant.
+fn pin_repo_read_to_global_only(skip: bool, query: &buzz_db::EventQuery) -> bool {
+    skip && query.channel_id.is_none()
+        && query.kinds.as_deref().is_some_and(|ks| {
+            !ks.is_empty()
+                && ks.iter().all(|&k| {
+                    k == buzz_core::kind::KIND_GIT_REPO_ANNOUNCEMENT as i32
+                        || k == buzz_core::kind::KIND_GIT_REPO_STATE as i32
+                })
+        })
+}
+
 //
 // The CLI injects extension fields (before_id, depth_limit, feed_types) into
 // Nostr filter JSON. nostr::Filter silently drops unknown fields during
@@ -1060,6 +1088,24 @@ pub async fn query_events(
             query.offset = Some(offset);
         }
 
+        // SQL-layer anonymous public-repo READ carve (flag-gated, OFF by
+        // default). When the anon repo-read bypass is active for this request,
+        // pin the repo-list fetch to community-global (channel-less) rows so the
+        // emitted WHERE is exactly:
+        //   community_id = $tenant AND kind IN (30617,30618)
+        //     AND channel_id IS NULL AND deleted_at IS NULL
+        // `global_only` is the existing EventQuery flag that adds
+        // `AND channel_id IS NULL`; setting it here means channel-scoped events
+        // (`channel_id IS NOT NULL`) are never fetched, so repo content published
+        // inside a channel stays gated. Independently triple-scoped in the SQL —
+        // kind ∈ {30617,30618} ∧ channel_id IS NULL ∧ community_id = $tenant —
+        // and fully inert unless `git_public_read` + a repo-read-only body. Guard
+        // on `channel_id.is_none()` because `global_only` and `channel_id` are
+        // mutually exclusive (a member's `#h`-scoped repo filter keeps its scope).
+        if pin_repo_read_to_global_only(skip_membership_for_public_repo_read, &query) {
+            query.global_only = true;
+        }
+
         catchall_queries.push((idx, query));
     }
 
@@ -1080,25 +1126,16 @@ pub async fn query_events(
         match filter_events {
             Ok(stored_events) => {
                 for se in stored_events {
-                    // Anonymous public-repo read carve (flag-gated, OFF by
-                    // default). Under `git_public_read`, repo-announcement
-                    // (30617) and repo-state (30618) events bypass the
-                    // per-event channel-visibility check. Both kinds are
-                    // global-only and carry no channel-scoped data, so this
-                    // fixes repos published with a non-NULL `channel_id` while
-                    // being a no-op for channel-less repos (which
-                    // `event_in_accessible_channel` already admits). Scope is
-                    // deliberately tight: ONLY these two kinds, ONLY under the
-                    // flag — every other kind still requires channel
-                    // accessibility, and the community boundary
-                    // (`get_accessible_channel_ids`) is untouched.
-                    let event_kind = se.event.kind.as_u16() as u32;
-                    let public_repo_read_carve = state.config.git_public_read
-                        && (event_kind == buzz_core::kind::KIND_GIT_REPO_ANNOUNCEMENT
-                            || event_kind == buzz_core::kind::KIND_GIT_REPO_STATE);
-                    if !public_repo_read_carve
-                        && !event_in_accessible_channel(&se, &accessible_channels)
-                    {
+                    // Channel-visibility gate. The anonymous public-repo READ
+                    // carve is enforced at the SQL layer above (`global_only`
+                    // pins those kinds to `channel_id IS NULL`), so channel-less
+                    // repo rows admit here unconditionally and channel-scoped
+                    // rows are never fetched — no per-event kind exception is
+                    // needed. This supersedes the post-fetch carve from
+                    // d9cef197, which was the wrong layer (per sprout) and also
+                    // over-broad: it bypassed this check for ALL 30617/30618
+                    // events, including channel-scoped ones.
+                    if !event_in_accessible_channel(&se, &accessible_channels) {
                         continue;
                     }
                     if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se) {
@@ -2984,6 +3021,86 @@ mod tests {
                 std::str::from_utf8(body).unwrap_or("<non-utf8>")
             );
         }
+    }
+
+    // ---- SQL-layer anon public-repo READ carve (`global_only` pin) ----
+    // Locks the decision that sets `EventQuery.global_only` so the emitted WHERE
+    // is exactly `community_id = $tenant AND kind IN (30617,30618) AND channel_id
+    // IS NULL AND deleted_at IS NULL`. The carve is triple-scoped and inert
+    // unless the anon repo-read bypass (`skip`) is active.
+
+    fn repo_read_query(
+        kinds: Option<Vec<i32>>,
+        channel: Option<uuid::Uuid>,
+    ) -> buzz_db::EventQuery {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let mut q = buzz_db::EventQuery::for_community(community);
+        q.kinds = kinds;
+        q.channel_id = channel;
+        q
+    }
+
+    #[test]
+    fn pin_repo_read_global_only_true_for_repo_kinds_under_bypass() {
+        // Bypass active + repo kinds + no channel scope → pin to channel-less.
+        assert!(pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(Some(vec![30617]), None)
+        ));
+        assert!(pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(Some(vec![30618]), None)
+        ));
+        assert!(pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(Some(vec![30617, 30618]), None)
+        ));
+    }
+
+    #[test]
+    fn pin_repo_read_global_only_false_unless_bypass_active() {
+        // Flag off / non-repo-read body ⇒ `skip == false` ⇒ never pin, so the
+        // carve is fully OFF and behavior is unchanged from before the flag.
+        assert!(!pin_repo_read_to_global_only(
+            false,
+            &repo_read_query(Some(vec![30617]), None)
+        ));
+        assert!(!pin_repo_read_to_global_only(
+            false,
+            &repo_read_query(Some(vec![30617, 30618]), None)
+        ));
+    }
+
+    #[test]
+    fn pin_repo_read_global_only_false_for_non_repo_or_degenerate_kinds() {
+        // Non-repo kind, mixed kinds, unrestricted (None), and empty kinds must
+        // never pin — the carve only ever narrows the two repo kinds.
+        assert!(!pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(Some(vec![9]), None)
+        ));
+        assert!(!pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(Some(vec![30617, 9]), None)
+        ));
+        assert!(!pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(None, None)
+        ));
+        assert!(!pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(Some(vec![]), None)
+        ));
+    }
+
+    #[test]
+    fn pin_repo_read_global_only_false_when_channel_scoped() {
+        // A repo filter that carries an (accessible) `#h` channel scope keeps it:
+        // `global_only` and `channel_id` are mutually exclusive in the DB layer.
+        assert!(!pin_repo_read_to_global_only(
+            true,
+            &repo_read_query(Some(vec![30617]), Some(uuid::Uuid::from_u128(1)))
+        ));
     }
 
     #[test]
