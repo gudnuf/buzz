@@ -133,6 +133,17 @@ pub struct Config {
     /// Default: `false`. Set via `BUZZ_ALLOW_NIP_OA_AUTH=true`.
     pub allow_nip_oa_auth: bool,
 
+    /// When `true`, anonymous (non-member) READ of public git repos is allowed:
+    /// the `/query` bridge serves kind:30617 (repo announcement) + kind:30618
+    /// (ref state) without the relay-membership gate, and the git smart-HTTP READ
+    /// routes (`info/refs`, `git-upload-pack` = clone/fetch) skip the membership
+    /// check. NIP-98 signature verification still runs on the git routes — only
+    /// the membership requirement is lifted. Chat, DMs, all event writes, and git
+    /// push (`git-receive-pack`) stay fully member-gated regardless of this flag.
+    ///
+    /// Default: `false` (zero behavior change). Set via `BUZZ_GIT_PUBLIC_READ=true`.
+    pub git_public_read: bool,
+
     /// Media storage configuration (S3/MinIO).
     pub media: buzz_media::MediaConfig,
     /// Maximum concurrent media uploads handled by one relay process.
@@ -279,6 +290,13 @@ impl Config {
             .unwrap_or(true);
 
         let allow_nip_oa_auth = std::env::var("BUZZ_ALLOW_NIP_OA_AUTH")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+
+        // Off by default. When on, anonymous non-members may READ public git
+        // repos (kind:30617/30618 via /query, and the git clone/fetch routes);
+        // writes and push stay member-gated. See the `git_public_read` field doc.
+        let git_public_read = std::env::var("BUZZ_GIT_PUBLIC_READ")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
@@ -527,6 +545,7 @@ impl Config {
             relay_operator_api_origin,
             relay_operator_pubkeys,
             allow_nip_oa_auth,
+            git_public_read,
             media,
             media_max_concurrent_uploads,
             media_max_concurrent_uploads_per_pubkey,
@@ -582,6 +601,10 @@ mod tests {
         assert!(
             !config.allow_nip_oa_auth,
             "allow_nip_oa_auth should default to false"
+        );
+        assert!(
+            !config.git_public_read,
+            "git_public_read should default to false (anon git read is opt-in)"
         );
         assert!(
             config.huddle_audio_available,

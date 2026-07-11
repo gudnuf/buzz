@@ -5,7 +5,11 @@
 //! - `POST /git/{owner}/{repo}/git-upload-pack` — clone/fetch
 //! - `POST /git/{owner}/{repo}/git-receive-pack` — push
 //!
-//! Auth: NIP-98 on all routes (clone + push). No public repos for v1.
+//! Auth: NIP-98 on all routes (clone + push). Relay membership is additionally
+//! required on every route by default; the READ routes (`info/refs` +
+//! `git-upload-pack`) drop ONLY the membership requirement — NIP-98 still
+//! enforced — when `config.git_public_read` is enabled. Push always requires
+//! membership.
 //! Transport: shells out to `git --stateless-rpc` with `env_clear()`.
 
 use std::path::Path;
@@ -70,6 +74,45 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
         parts: &mut axum::http::request::Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        // Non-read git routes (push + anything else) always require membership.
+        authenticate_git(parts, state, true).await
+    }
+}
+
+/// NIP-98 auth extractor for git READ routes (`info/refs`, `git-upload-pack` —
+/// clone/fetch). Identical to [`GitAuth`], including full NIP-98 signature
+/// verification, EXCEPT that when `config.git_public_read` is enabled the
+/// relay-membership (NIP-43) requirement is lifted for these READ routes only.
+/// Push (`git-receive-pack`) always uses [`GitAuth`] and stays member-gated.
+/// Flag off ⇒ `require_membership == true` ⇒ behavior identical to [`GitAuth`].
+pub struct GitReadAuth(pub GitAuth);
+
+impl axum::extract::FromRequestParts<Arc<AppState>> for GitReadAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let require_membership = !state.config.git_public_read;
+        authenticate_git(parts, state, require_membership)
+            .await
+            .map(GitReadAuth)
+    }
+}
+
+/// Shared NIP-98 authentication for all git smart-HTTP routes.
+///
+/// ALWAYS verifies the NIP-98 `Authorization: Nostr` token (base64 decode,
+/// host-bound `u`-tag URL match against the server-resolved tenant, ±60s
+/// timestamp window). `require_membership` gates ONLY the relay-membership
+/// (NIP-43) check: git READ routes pass `false` when `config.git_public_read`
+/// is enabled; every other caller passes `true`.
+async fn authenticate_git(
+    parts: &mut axum::http::request::Parts,
+    state: &Arc<AppState>,
+    require_membership: bool,
+) -> Result<GitAuth, Response> {
         let method = parts.method.as_str();
 
         let auth_header = parts
@@ -185,26 +228,32 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
         // The ±60s timestamp window + URL scoping + HTTPS transport provide sufficient
         // replay protection for v1. Per-request signing requires protocol changes.
 
-        // Relay membership gate (NIP-43).
-        let auth_tag = parts
-            .headers
-            .get("x-auth-tag")
-            .and_then(|v| v.to_str().ok());
-        if crate::api::relay_members::enforce_relay_membership(
-            state,
-            tenant.community(),
-            pubkey.as_bytes(),
-            auth_tag,
-        )
-        .await
-        .is_err()
-        {
-            warn!(pubkey = %pubkey.to_hex(), "git: relay membership denied");
-            return Err((StatusCode::FORBIDDEN, "restricted: not a relay member").into_response());
+        // Relay membership gate (NIP-43). Skipped ONLY for public git READ
+        // routes when `config.git_public_read` is enabled (see `GitReadAuth`);
+        // the NIP-98 signature check above always runs. Push and every other
+        // caller pass `require_membership = true`, leaving this gate unchanged.
+        if require_membership {
+            let auth_tag = parts
+                .headers
+                .get("x-auth-tag")
+                .and_then(|v| v.to_str().ok());
+            if crate::api::relay_members::enforce_relay_membership(
+                state,
+                tenant.community(),
+                pubkey.as_bytes(),
+                auth_tag,
+            )
+            .await
+            .is_err()
+            {
+                warn!(pubkey = %pubkey.to_hex(), "git: relay membership denied");
+                return Err(
+                    (StatusCode::FORBIDDEN, "restricted: not a relay member").into_response(),
+                );
+            }
         }
 
         Ok(GitAuth { pubkey, tenant })
-    }
 }
 
 /// Construct the repo-root NIP-98 `u` URL expected for a git HTTP request.
@@ -513,7 +562,7 @@ fn build_upload_pack_advertisement(manifest: &super::manifest::Manifest) -> Vec<
 /// error" behavior is gone — A1 detectability holds on the read side too.
 pub async fn info_refs(
     State(state): State<Arc<AppState>>,
-    auth: GitAuth,
+    GitReadAuth(auth): GitReadAuth,
     AxumPath(params): AxumPath<GitRepoParams>,
     Query(query): Query<InfoRefsQuery>,
 ) -> Result<Response, Response> {
@@ -700,7 +749,7 @@ async fn info_refs_subprocess(
 /// the tempdir lives only for the duration of this request.
 pub async fn upload_pack(
     State(state): State<Arc<AppState>>,
-    auth: GitAuth,
+    GitReadAuth(auth): GitReadAuth,
     AxumPath(params): AxumPath<GitRepoParams>,
     body: Body,
 ) -> Result<Response, Response> {
