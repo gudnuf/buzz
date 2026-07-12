@@ -10,11 +10,11 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use buzz_auth::Scope;
+use buzz_core::CommunityId;
 use buzz_core::kind::{
-    event_kind_u32, is_identity_archive_request_kind, is_parameterized_replaceable,
-    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
-    KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
-    KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
+    KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC, KIND_APPROVAL_DENY,
+    KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET, KIND_CANVAS,
+    KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
     KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET, KIND_FORUM_COMMENT,
     KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH,
     KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE,
@@ -33,11 +33,11 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_PINNED, KIND_STREAM_MESSAGE_SCHEDULED,
     KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEXT_NOTE, KIND_USER_STATUS,
     KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
-    RELAY_ADMIN_REMOVE_MEMBER, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_REMOVE_MEMBER, RELAY_ADMIN_SET_WORKSPACE_PROFILE, event_kind_u32,
+    is_identity_archive_request_kind, is_parameterized_replaceable, is_relay_admin_kind,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
-use buzz_core::CommunityId;
 use nostr::Event;
 
 use crate::state::AppState;
@@ -45,9 +45,14 @@ use crate::state::AppState;
 use super::event::dispatch_persistent_event;
 
 use crate::conformance::{
-    self as conf, channel_label, claimed_community_from_event, emit, msg_id_label,
-    state_for_request, EmitGuard, TraceAction, Verdict,
+    self as conf, EmitGuard, TraceAction, Verdict, channel_label, claimed_community_from_event,
+    emit, msg_id_label, state_for_request,
 };
+
+const KIND_MOBEE_JOB_RECEIPT: u32 = 3400;
+const KIND_MOBEE_JOB_OFFER: u32 = 5109;
+const KIND_MOBEE_JOB_RESULT: u32 = 6109;
+const KIND_MOBEE_JOB_FEEDBACK: u32 = 7000;
 
 /// How the HTTP caller authenticated (for [`IngestAuth::Http`]).
 #[derive(Debug, Clone)]
@@ -253,6 +258,11 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         KIND_DM_OPEN | KIND_DM_ADD_MEMBER | KIND_DM_HIDE => Ok(Scope::MessagesWrite),
         KIND_WORKFLOW_DEF | KIND_WORKFLOW_TRIGGER => Ok(Scope::MessagesWrite),
         KIND_APPROVAL_GRANT | KIND_APPROVAL_DENY => Ok(Scope::MessagesWrite),
+        // Mobee job loop: offer, result, feedback/claim/accept, co-signed receipt.
+        KIND_MOBEE_JOB_OFFER
+        | KIND_MOBEE_JOB_RESULT
+        | KIND_MOBEE_JOB_FEEDBACK
+        | KIND_MOBEE_JOB_RECEIPT => Ok(Scope::MessagesWrite),
         _ => Err("restricted: unknown event kind"),
     }
 }
@@ -2473,6 +2483,23 @@ mod tests {
                 required_scope_for_kind(kind, &dummy).unwrap(),
                 Scope::MessagesWrite,
                 "kind {kind} should require MessagesWrite scope"
+            );
+        }
+    }
+
+    #[test]
+    fn mobee_job_kinds_require_messages_write_scope() {
+        let dummy = make_dummy_event();
+        for kind in [
+            KIND_MOBEE_JOB_OFFER,
+            KIND_MOBEE_JOB_RESULT,
+            KIND_MOBEE_JOB_FEEDBACK,
+            KIND_MOBEE_JOB_RECEIPT,
+        ] {
+            assert_eq!(
+                required_scope_for_kind(kind, &dummy).unwrap(),
+                Scope::MessagesWrite,
+                "Mobee kind {kind} should require MessagesWrite scope"
             );
         }
     }
