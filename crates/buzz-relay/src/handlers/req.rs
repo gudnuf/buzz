@@ -47,7 +47,7 @@ pub async fn handle_req(
     conn: Arc<ConnectionState>,
     state: Arc<AppState>,
 ) {
-    let (conn_id, pubkey_bytes, token_channel_ids) = {
+    let (conn_id, pubkey_bytes, token_channel_ids, anonymous_open_read) = {
         let auth = conn.auth_state.read().await;
         match &*auth {
             AuthState::Authenticated(ctx) => {
@@ -71,7 +71,19 @@ pub async fn handle_req(
                     return;
                 }
 
-                (conn.conn_id, pk_bytes, ctx.channel_ids.clone())
+                (conn.conn_id, pk_bytes, ctx.channel_ids.clone(), false)
+            }
+            _ if state.config.open_read => {
+                let subs = conn.subscriptions.lock().await;
+                if !subs.contains_key(&sub_id) && subs.len() >= MAX_SUBSCRIPTIONS {
+                    conn.send(RelayMessage::closed(
+                        &sub_id,
+                        "error: too many subscriptions",
+                    ));
+                    return;
+                }
+
+                (conn.conn_id, Vec::new(), None, true)
             }
             _ => {
                 conn.send(RelayMessage::notice(
@@ -86,15 +98,19 @@ pub async fn handle_req(
         }
     };
 
-    let mut accessible_channels = match state
-        .get_accessible_channel_ids_cached(conn.tenant.community(), &pubkey_bytes)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            warn!(conn_id = %conn_id, "Failed to get accessible channels: {e}");
-            conn.send(RelayMessage::closed(&sub_id, "error: database error"));
-            return;
+    let mut accessible_channels = if anonymous_open_read {
+        Vec::new()
+    } else {
+        match state
+            .get_accessible_channel_ids_cached(conn.tenant.community(), &pubkey_bytes)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                warn!(conn_id = %conn_id, "Failed to get accessible channels: {e}");
+                conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+                return;
+            }
         }
     };
     if let Some(allowed) = token_channel_ids.as_deref() {
@@ -122,6 +138,10 @@ pub async fn handle_req(
     // is what fixes the search false-miss: a `#h=<just-added>` search would
     // otherwise be scoped against the stale vector and return empty.
     if let Some(ch_id) = channel_id {
+        if anonymous_open_read {
+            conn.send(RelayMessage::eose(&sub_id));
+            return;
+        }
         let token_allows = token_channel_ids
             .as_deref()
             .is_none_or(|allowed| allowed.contains(&ch_id));
@@ -174,7 +194,11 @@ pub async fn handle_req(
     // channel-scoped subs can never receive globally-stored events because of
     // the fan_out() invariant in subscription.rs.
     if channel_id.is_none() {
-        let authed_pubkey_hex = hex::encode(&pubkey_bytes);
+        let authed_pubkey_hex = if anonymous_open_read {
+            String::new()
+        } else {
+            hex::encode(&pubkey_bytes)
+        };
         if !p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
             conn.send(RelayMessage::closed(
                 &sub_id,
@@ -227,28 +251,30 @@ pub async fn handle_req(
         return;
     }
 
-    {
-        let mut subs = conn.subscriptions.lock().await;
-        subs.insert(sub_id.clone(), filters.clone());
-    }
+    if !anonymous_open_read {
+        {
+            let mut subs = conn.subscriptions.lock().await;
+            subs.insert(sub_id.clone(), filters.clone());
+        }
 
-    let replaced = state.sub_registry.register_scoped(
-        conn.tenant.community(),
-        conn_id,
-        sub_id.clone(),
-        filters.clone(),
-        channel_id,
-    );
-    if let Some(replaced) = replaced {
+        let replaced = state.sub_registry.register_scoped(
+            conn.tenant.community(),
+            conn_id,
+            sub_id.clone(),
+            filters.clone(),
+            channel_id,
+        );
+        if let Some(replaced) = replaced {
+            state
+                .pubsub
+                .release_topic(&conn.tenant, topic_for_subscription(replaced.channel_id))
+                .await;
+        }
         state
             .pubsub
-            .release_topic(&conn.tenant, topic_for_subscription(replaced.channel_id))
+            .retain_topic(&conn.tenant, topic_for_subscription(channel_id))
             .await;
     }
-    state
-        .pubsub
-        .retain_topic(&conn.tenant, topic_for_subscription(channel_id))
-        .await;
 
     debug!(conn_id = %conn_id, sub_id = %sub_id, "Subscription registered");
 
@@ -283,8 +309,15 @@ pub async fn handle_req(
                     })
                     .or(channel_id)
             };
-            let params =
-                filter_to_query_params(filter, per_filter_channel, conn.tenant.community());
+            let params = if anonymous_open_read {
+                open_read_filter_to_query_params(
+                    filter,
+                    per_filter_channel,
+                    conn.tenant.community(),
+                )
+            } else {
+                filter_to_query_params(filter, per_filter_channel, conn.tenant.community())
+            };
             (idx, per_filter_channel, params)
         })
         .collect();
@@ -964,6 +997,18 @@ fn filter_to_query_params(
     }
 }
 
+fn open_read_filter_to_query_params(
+    filter: &Filter,
+    channel_id: Option<uuid::Uuid>,
+    community: buzz_core::tenant::CommunityId,
+) -> EventQuery {
+    let mut query = filter_to_query_params(filter, channel_id, community);
+    if channel_id.is_none() {
+        query.global_only = true;
+    }
+    query
+}
+
 /// Extract a single channel UUID from filter generic tags, or `None` if the
 /// subscription is logically global.
 ///
@@ -1230,6 +1275,30 @@ mod tests {
             (0..n).collect::<Vec<_>>(),
             "buffered pipeline must preserve input (filter) order regardless of completion order"
         );
+    }
+
+    #[test]
+    fn open_read_query_params_pin_unscoped_reads_to_global_rows() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let filter = Filter::new().kind(nostr::Kind::Custom(5109));
+
+        let query = open_read_filter_to_query_params(&filter, None, community);
+
+        assert!(query.global_only);
+        assert!(query.channel_id.is_none());
+        assert_eq!(query.kinds, Some(vec![5109]));
+    }
+
+    #[test]
+    fn open_read_query_params_preserve_explicit_channel_scope() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let channel = uuid::Uuid::new_v4();
+        let filter = Filter::new().kind(nostr::Kind::Custom(5109));
+
+        let query = open_read_filter_to_query_params(&filter, Some(channel), community);
+
+        assert!(!query.global_only);
+        assert_eq!(query.channel_id, Some(channel));
     }
 
     #[test]

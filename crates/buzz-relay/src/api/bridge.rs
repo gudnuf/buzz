@@ -789,10 +789,17 @@ pub async fn query_events(
     // (member or not), so this lifts ONLY membership — not authentication — and
     // only for two `is_global_only_kind` kinds that carry no channel-scoped
     // data. Any other kind, or a filter with no `kinds` restriction, falls
-    // through to the gate. Flag off ⇒ short-circuit ⇒ unchanged prior behavior.
+    // through to the gate unless the deployment-wide open-read flag below is on.
     let skip_membership_for_public_repo_read =
         state.config.git_public_read && body_is_public_repo_read_only(&body);
-    if !skip_membership_for_public_repo_read {
+
+    // Open relay READ bypass (flag-gated, OFF by default). `BUZZ_OPEN_READ`
+    // lifts the relay-membership gate for bridge queries across all kinds on
+    // the open unit. Authentication, p-gated/engram/author-only result gates,
+    // and channel visibility checks still run below; this flag only changes the
+    // relay-member requirement.
+    let skip_membership_for_open_read = state.config.open_read;
+    if !(skip_membership_for_public_repo_read || skip_membership_for_open_read) {
         super::relay_members::enforce_relay_membership(
             &state,
             tenant.community(),
@@ -2949,7 +2956,9 @@ mod tests {
     fn anon_repo_read_accepts_plain_repo_list() {
         assert!(body_is_public_repo_read_only(br#"[{"kinds":[30617]}]"#));
         assert!(body_is_public_repo_read_only(br#"[{"kinds":[30618]}]"#));
-        assert!(body_is_public_repo_read_only(br#"[{"kinds":[30617,30618]}]"#));
+        assert!(body_is_public_repo_read_only(
+            br#"[{"kinds":[30617,30618]}]"#
+        ));
         // Standard plain-filter fields are allowed (re-applied by filters_match).
         assert!(body_is_public_repo_read_only(
             br#"[{"kinds":[30617],"authors":["ab"],"limit":50,"since":1,"until":9}]"#
@@ -2957,7 +2966,9 @@ mod tests {
         assert!(body_is_public_repo_read_only(
             br##"[{"kinds":[30618],"#d":["repo"],"#a":["30617:ab:repo"]}]"##
         ));
-        assert!(body_is_public_repo_read_only(br#"[{"kinds":[30617],"ids":["ff"]}]"#));
+        assert!(body_is_public_repo_read_only(
+            br#"[{"kinds":[30617],"ids":["ff"]}]"#
+        ));
         // Multiple filters, each a valid repo-list filter.
         assert!(body_is_public_repo_read_only(
             br#"[{"kinds":[30617]},{"kinds":[30618]}]"#
@@ -3000,20 +3011,20 @@ mod tests {
     #[test]
     fn anon_repo_read_rejects_non_allowlisted_kinds_and_degenerate_bodies() {
         for body in [
-            br#"[{"kinds":[9]}]"#.as_slice(),                     // chat
-            br#"[{"kinds":[45001]}]"#.as_slice(),                 // forum
-            br#"[{"kinds":[45003]}]"#.as_slice(),                 // job
-            br#"[{"kinds":[30617,9]}]"#.as_slice(),               // mixed repo + chat
-            br#"[{"kinds":[]}]"#.as_slice(),                      // empty kinds
-            br#"[{"authors":["ab"]}]"#.as_slice(),                // no kinds (unrestricted)
-            br#"[{}]"#.as_slice(),                                // no kinds
-            br#"[]"#.as_slice(),                                  // empty array
-            br#"[{"kinds":[30617]},{"kinds":[9]}]"#.as_slice(),   // one bad filter poisons
-            br#"{"kinds":[30617]}"#.as_slice(),                   // object, not array
-            br#"[42]"#.as_slice(),                                // non-object element
-            br#"[{"kinds":"30617"}]"#.as_slice(),                 // kinds not an array
-            br#"[{"kinds":[30617.5]}]"#.as_slice(),               // non-integer kind
-            b"not json".as_slice(),                               // parse failure
+            br#"[{"kinds":[9]}]"#.as_slice(),                   // chat
+            br#"[{"kinds":[45001]}]"#.as_slice(),               // forum
+            br#"[{"kinds":[45003]}]"#.as_slice(),               // job
+            br#"[{"kinds":[30617,9]}]"#.as_slice(),             // mixed repo + chat
+            br#"[{"kinds":[]}]"#.as_slice(),                    // empty kinds
+            br#"[{"authors":["ab"]}]"#.as_slice(),              // no kinds (unrestricted)
+            br#"[{}]"#.as_slice(),                              // no kinds
+            br#"[]"#.as_slice(),                                // empty array
+            br#"[{"kinds":[30617]},{"kinds":[9]}]"#.as_slice(), // one bad filter poisons
+            br#"{"kinds":[30617]}"#.as_slice(),                 // object, not array
+            br#"[42]"#.as_slice(),                              // non-object element
+            br#"[{"kinds":"30617"}]"#.as_slice(),               // kinds not an array
+            br#"[{"kinds":[30617.5]}]"#.as_slice(),             // non-integer kind
+            b"not json".as_slice(),                             // parse failure
         ] {
             assert!(
                 !body_is_public_repo_read_only(body),

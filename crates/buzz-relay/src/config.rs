@@ -144,6 +144,15 @@ pub struct Config {
     /// Default: `false` (zero behavior change). Set via `BUZZ_GIT_PUBLIC_READ=true`.
     pub git_public_read: bool,
 
+    /// When true, anonymous WebSocket REQ reads are allowed against community-global
+    /// (channel-less) rows, and HTTP bridge `/query` requests skip the relay
+    /// membership gate. This is intended only for explicitly open relay units:
+    /// writes, channel-scoped rows, p-gated result rows, engrams, and author-only
+    /// events remain protected by their existing gates.
+    ///
+    /// Default: `false` (zero behavior change). Set via `BUZZ_OPEN_READ=true`.
+    pub open_read: bool,
+
     /// Media storage configuration (S3/MinIO).
     pub media: buzz_media::MediaConfig,
     /// Maximum concurrent media uploads handled by one relay process.
@@ -297,6 +306,10 @@ impl Config {
         // repos (kind:30617/30618 via /query, and the git clone/fetch routes);
         // writes and push stay member-gated. See the `git_public_read` field doc.
         let git_public_read = std::env::var("BUZZ_GIT_PUBLIC_READ")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+
+        let open_read = std::env::var("BUZZ_OPEN_READ")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
@@ -546,6 +559,7 @@ impl Config {
             relay_operator_pubkeys,
             allow_nip_oa_auth,
             git_public_read,
+            open_read,
             media,
             media_max_concurrent_uploads,
             media_max_concurrent_uploads_per_pubkey,
@@ -605,6 +619,10 @@ mod tests {
         assert!(
             !config.git_public_read,
             "git_public_read should default to false (anon git read is opt-in)"
+        );
+        assert!(
+            !config.open_read,
+            "open_read should default to false (anon relay read is opt-in)"
         );
         assert!(
             config.huddle_audio_available,
@@ -688,6 +706,18 @@ mod tests {
         assert!(
             !config.huddle_audio_available,
             "BUZZ_HUDDLE_AUDIO_AVAILABLE=false must disable huddle audio (multi-pod deployments)"
+        );
+    }
+
+    #[test]
+    fn open_read_can_be_enabled_for_open_relay_units() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        std::env::set_var("BUZZ_OPEN_READ", "true");
+        let config = Config::from_env().expect("config");
+        std::env::remove_var("BUZZ_OPEN_READ");
+        assert!(
+            config.open_read,
+            "BUZZ_OPEN_READ=true must enable anonymous open relay reads"
         );
     }
 
