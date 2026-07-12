@@ -81,6 +81,8 @@ function RepoTabs({
   repoId,
   treeEntries,
   treeLoading,
+  treePath,
+  onNavigate,
   commits,
   commitsLoading,
   readme,
@@ -89,6 +91,8 @@ function RepoTabs({
   repoId: string;
   treeEntries: TreeEntry[] | undefined;
   treeLoading: boolean;
+  treePath: string;
+  onNavigate: (path: string) => void;
   commits: CommitInfo[] | undefined;
   commitsLoading: boolean;
   readme: ReadmeResult | null | undefined;
@@ -131,8 +135,13 @@ function RepoTabs({
             entries={treeEntries}
             isLoading={treeLoading}
             repoId={repoId}
+            basePath={treePath}
+            onNavigate={onNavigate}
           />
-          <RepoReadmeSection readme={readme} isLoading={readmeLoading} />
+          {/* README is a repo-root concept — only surface it at the root. */}
+          {treePath === "" && (
+            <RepoReadmeSection readme={readme} isLoading={readmeLoading} />
+          )}
         </>
       )}
       {tab === "commits" && (
@@ -151,11 +160,19 @@ export function RepoDetailPage() {
   const owner = repo?.owner ?? "";
   const repoName = repo?.id ?? "";
 
+  // Current directory within the tree ("" = repo root). Client-side only:
+  // clicking a folder re-reads the tree at this path. Reset when the repo
+  // changes (the route param can change without remounting this component).
+  const [treePath, setTreePath] = useState("");
+  useEffect(() => {
+    setTreePath("");
+  }, [repoId]);
+
   const {
     data: treeEntries,
     isLoading: treeLoading,
     error: treeError,
-  } = useGitTree(owner, repoName, defaultRef);
+  } = useGitTree(owner, repoName, defaultRef, treePath);
   const {
     data: commits,
     isLoading: commitsLoading,
@@ -265,6 +282,8 @@ export function RepoDetailPage() {
           repoId={repoId}
           treeEntries={treeEntries}
           treeLoading={treeLoading}
+          treePath={treePath}
+          onNavigate={setTreePath}
           commits={commits}
           commitsLoading={commitsLoading}
           readme={readme}
