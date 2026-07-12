@@ -4,7 +4,6 @@ import {
   Check,
   Copy,
   ExternalLink,
-  MessageSquare,
   Users,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -302,14 +301,21 @@ export function RepoDetailPage() {
           </div>
         )}
 
-        {/* External link — validate scheme to prevent javascript: XSS */}
+        {/* External "web" link (NIP-34 `web` tag). Validate the scheme to
+            prevent javascript: XSS, and suppress git-transport URLs
+            (`…/<repo>.git`): those are clone endpoints, not browsable pages,
+            so following one hits the smart-HTTP transport and 404s. The clone
+            URL is already offered above with a copy button, so a `.git` web
+            tag would just be a broken duplicate. */}
         {(() => {
           if (!repo.webUrl) return null;
           let safe: string | null = null;
           try {
-            safe = /^https?:/.test(new URL(repo.webUrl).protocol)
-              ? repo.webUrl
-              : null;
+            const u = new URL(repo.webUrl);
+            safe =
+              /^https?:/.test(u.protocol) && !u.pathname.endsWith(".git")
+                ? repo.webUrl
+                : null;
           } catch {
             safe = null;
           }
@@ -326,17 +332,9 @@ export function RepoDetailPage() {
           );
         })()}
 
-        {/* Channel link */}
-        {repo.channelId && (
-          <div className="mt-8">
-            <Button variant="outline" asChild>
-              <a href={`/channels/${repo.channelId}`}>
-                <MessageSquare className="h-4 w-4" />
-                View channel
-              </a>
-            </Button>
-          </div>
-        )}
+        {/* No in-app "View channel" link: the web client is a repo browser
+            with no /channels route, so linking there rendered a Not Found
+            page. Channels live in the Buzz desktop app. */}
       </div>
 
       {/* Sidebar */}
