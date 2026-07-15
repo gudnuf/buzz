@@ -225,28 +225,32 @@ async fn handle_active_connection(
         heartbeat_cancel,
     ));
 
-    let auth_timeout_conn = Arc::clone(&conn);
-    let auth_timeout_cancel = cancel.clone();
-    let auth_timeout_task = tokio::spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep(AUTH_TIMEOUT) => {
-                let authenticated = matches!(
-                    *auth_timeout_conn.auth_state.read().await,
-                    AuthState::Authenticated(_)
-                );
-                if !authenticated {
-                    warn!(
-                        conn_id = %auth_timeout_conn.conn_id,
-                        timeout_secs = AUTH_TIMEOUT.as_secs(),
-                        "NIP-42 auth timeout — closing connection"
+    let auth_timeout_task = if state.config.open_read {
+        None
+    } else {
+        let auth_timeout_conn = Arc::clone(&conn);
+        let auth_timeout_cancel = cancel.clone();
+        Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(AUTH_TIMEOUT) => {
+                    let authenticated = matches!(
+                        *auth_timeout_conn.auth_state.read().await,
+                        AuthState::Authenticated(_)
                     );
-                    metrics::counter!("buzz_ws_auth_timeouts_total").increment(1);
-                    auth_timeout_cancel.cancel();
+                    if !authenticated {
+                        warn!(
+                            conn_id = %auth_timeout_conn.conn_id,
+                            timeout_secs = AUTH_TIMEOUT.as_secs(),
+                            "NIP-42 auth timeout — closing connection"
+                        );
+                        metrics::counter!("buzz_ws_auth_timeouts_total").increment(1);
+                        auth_timeout_cancel.cancel();
+                    }
                 }
+                _ = auth_timeout_cancel.cancelled() => {}
             }
-            _ = auth_timeout_cancel.cancelled() => {}
-        }
-    });
+        }))
+    };
 
     recv_loop(
         ws_recv,
@@ -260,7 +264,9 @@ async fn handle_active_connection(
     cancel.cancel();
     let _ = send_task.await;
     let _ = heartbeat_task.await;
-    let _ = auth_timeout_task.await;
+    if let Some(auth_timeout_task) = auth_timeout_task {
+        let _ = auth_timeout_task.await;
+    }
 
     for removed in state.sub_registry.remove_connection(conn.conn_id) {
         state

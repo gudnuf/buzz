@@ -151,6 +151,26 @@ pub struct Config {
     /// Default: `false`. Set via `BUZZ_ALLOW_NIP_OA_AUTH=true`.
     pub allow_nip_oa_auth: bool,
 
+    /// When `true`, anonymous (non-member) READ of public git repos is allowed:
+    /// the `/query` bridge serves kind:30617 (repo announcement) + kind:30618
+    /// (ref state) without the relay-membership gate, and the git smart-HTTP READ
+    /// routes (`info/refs`, `git-upload-pack` = clone/fetch) skip the membership
+    /// check. NIP-98 signature verification still runs on the git routes — only
+    /// the membership requirement is lifted. Chat, DMs, all event writes, and git
+    /// push (`git-receive-pack`) stay fully member-gated regardless of this flag.
+    ///
+    /// Default: `false` (zero behavior change). Set via `BUZZ_GIT_PUBLIC_READ=true`.
+    pub git_public_read: bool,
+
+    /// When true, anonymous WebSocket REQ reads are allowed against community-global
+    /// (channel-less) rows, and HTTP bridge `/query` requests skip the relay
+    /// membership gate. This is intended only for explicitly open relay units:
+    /// writes, channel-scoped rows, p-gated result rows, engrams, and author-only
+    /// events remain protected by their existing gates.
+    ///
+    /// Default: `false` (zero behavior change). Set via `BUZZ_OPEN_READ=true`.
+    pub open_read: bool,
+
     /// Media storage configuration (S3/MinIO).
     pub media: buzz_media::MediaConfig,
     /// Maximum concurrent media uploads handled by one relay process.
@@ -376,6 +396,17 @@ impl Config {
             .unwrap_or(false);
 
         let allow_nip_oa_auth = std::env::var("BUZZ_ALLOW_NIP_OA_AUTH")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+
+        // Off by default. When on, anonymous non-members may READ public git
+        // repos (kind:30617/30618 via /query, and the git clone/fetch routes);
+        // writes and push stay member-gated. See the `git_public_read` field doc.
+        let git_public_read = std::env::var("BUZZ_GIT_PUBLIC_READ")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+
+        let open_read = std::env::var("BUZZ_OPEN_READ")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
@@ -659,6 +690,8 @@ impl Config {
             relay_operator_api_origin,
             relay_operator_pubkeys,
             allow_nip_oa_auth,
+            git_public_read,
+            open_read,
             media,
             media_max_concurrent_uploads,
             media_max_concurrent_uploads_per_pubkey,
@@ -722,6 +755,14 @@ mod tests {
         assert!(
             !config.serve_git_web_gui,
             "serve_git_web_gui should default to false"
+        );
+        assert!(
+            !config.git_public_read,
+            "git_public_read should default to false (anon git read is opt-in)"
+        );
+        assert!(
+            !config.open_read,
+            "open_read should default to false (anon relay read is opt-in)"
         );
         assert!(
             config.huddle_audio_available,
@@ -872,6 +913,18 @@ mod tests {
         assert!(
             !config.huddle_audio_available,
             "BUZZ_HUDDLE_AUDIO_AVAILABLE=false must disable huddle audio (multi-pod deployments)"
+        );
+    }
+
+    #[test]
+    fn open_read_can_be_enabled_for_open_relay_units() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        std::env::set_var("BUZZ_OPEN_READ", "true");
+        let config = Config::from_env().expect("config");
+        std::env::remove_var("BUZZ_OPEN_READ");
+        assert!(
+            config.open_read,
+            "BUZZ_OPEN_READ=true must enable anonymous open relay reads"
         );
     }
 
