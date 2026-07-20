@@ -771,21 +771,48 @@ pub async fn upload_pack(
         Err(e) => return Err(hydrate_error_to_response(&params.owner, &params.repo, e)),
     };
 
-    // Track A: stream the subprocess stdout straight into the response body
-    // instead of buffering the whole pack into RAM. `repo` (the hydrated
-    // tempdir) is moved into the stream and stays alive until the last byte
-    // is drained — the streaming analogue of the old `drop(repo)`. The
-    // `_permit` (git semaphore) is bound for the function scope; binding it
-    // here keeps it held only until the response head is built, not for the
-    // whole drain. That's intentional — see Track C notes on permit hold time.
-    stream_git_read(
-        repo,
+    // Buffered read (NOT streamed): run `git upload-pack` to completion, then
+    // decide the response. The old streaming path committed the 200 OK head
+    // before git ran, so an upload-pack failure — e.g. a hydrated repo that
+    // cannot serve a multi-round negotiation — reached the client as a silent
+    // empty-200, indistinguishable from "remote end hung up". Buffering lets us
+    // check the exit status and FAIL CLOSED with a real error instead of
+    // masking it, and lets git's stderr be logged for diagnosis.
+    //
+    // TRADE-OFF: the whole pack is held in memory per fetch (bounded by
+    // `git_max_repo_bytes`, which is >= any hydrated repo's on-disk size, so it
+    // never rejects a legitimate pack). Fine at current repo sizes; a large
+    // monorepo clone would spike RSS. Future work if repos grow: stream the
+    // body but peek the first chunk / check a completion trailer so failures
+    // still fail closed.
+    let output = run_git_at(
+        repo.path(),
         "upload-pack",
-        &[],
         body,
-        Vec::new(),
-        "application/x-git-upload-pack-result".to_string(),
+        &[],
+        &state.config.git_repo_path,
+        state.config.git_max_repo_bytes,
     )
+    .await?;
+    // `run_git_at` waited for the subprocess to exit, so the hydrated tempdir
+    // is safe to drop now (its objects have been fully read).
+    drop(repo);
+
+    // Fail closed. A healthy upload-pack always emits a valid pkt-line stream
+    // (at minimum a NAK); a non-zero exit or empty output means git failed, and
+    // serving that as a 200 is the silent-mask bug. For "upload-pack",
+    // `run_git_at` sets `ok = status.success()` and logs git's stderr on both a
+    // non-zero exit and the exit-0-but-empty case.
+    if !output.ok || output.stdout.is_empty() {
+        warn!(
+            ok = output.ok,
+            stdout_bytes = output.stdout.len(),
+            "git upload-pack failed or produced no output — failing closed \
+             (this was previously masked as an empty 200 OK)"
+        );
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "git upload-pack failed").into_response());
+    }
+    Ok(build_git_response("upload-pack", output))
 }
 
 /// `POST /git/{owner}/{repo}/git-receive-pack`
@@ -1071,6 +1098,19 @@ async fn run_git_at(
         (StatusCode::INTERNAL_SERVER_ERROR, "git error").into_response()
     })?;
 
+    // Surface the silent-failure case: git exited 0 but produced no output. For
+    // upload-pack this is the multi-round-negotiation death that used to reach
+    // the client as an empty 200 OK; log git's stderr so the trigger is
+    // diagnosable in the journal. (The read handler fails this closed.)
+    if status.success() && stdout.is_empty() {
+        let stderr = read_log_prefix(stderr_tmp.path(), 64 * 1024).await;
+        warn!(
+            stderr = %stderr,
+            service = %service,
+            "git subprocess exited 0 but produced no output"
+        );
+    }
+
     let report_rejected = service == "receive-pack" && receive_pack_report_rejected(&stdout);
     if report_rejected {
         warn!(
@@ -1188,131 +1228,6 @@ impl<'a> Iterator for PktLineIter<'a> {
             return Some(payload);
         }
     }
-}
-
-/// Keeps the git subprocess and its hydrated workspace alive for exactly as
-/// long as the response body is being streamed.
-///
-/// The HTTP body is a [`tokio_util::io::ReaderStream`] over the child's
-/// stdout. That borrows nothing it can keep alive on its own: the `Child`
-/// (whose `kill_on_drop` would otherwise reap the process mid-stream) and the
-/// [`HydratedRepo`] tempdir (whose objects the subprocess is still reading)
-/// must outlive the last byte. We park both here and drop them only when the
-/// stream is exhausted or the client disconnects — the structural analogue of
-/// the `drop(repo)` the buffered path did after `wait_with_output`.
-///
-/// Why streaming is safe here but **not** on the push path: these are
-/// read-only operations (`upload-pack`, `info/refs --advertise-refs`). They
-/// never mutate published state, so there is no fence to preserve — contrast
-/// `receive_pack`, which must buffer into [`PackOutput`] so [`finalize_push`]
-/// can sequence the pointer CAS *before* any 2xx byte exists.
-struct StreamingGit {
-    inner: tokio_util::io::ReaderStream<tokio::process::ChildStdout>,
-    /// Held purely to extend lifetime. `kill_on_drop(true)` means dropping
-    /// this after the stream completes reaps any lingering process; on the
-    /// happy path the child has already exited by then.
-    _child: tokio::process::Child,
-    /// The ephemeral bare repo the subprocess reads objects from. Must not be
-    /// removed from disk until the subprocess is done — i.e. until the stream
-    /// ends.
-    _repo: HydratedRepo,
-}
-
-impl futures_util::Stream for StreamingGit {
-    type Item = Result<bytes::Bytes, std::io::Error>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        std::pin::Pin::new(&mut self.inner).poll_next(cx)
-    }
-}
-
-/// Spawn a read-only `git --stateless-rpc <service>` subprocess and return a
-/// streaming [`Response`] whose body is the child's stdout, optionally
-/// preceded by `prefix` bytes (used by `info/refs` for the
-/// `# service=…\n0000` pkt-line header).
-///
-/// The request `body` is pumped to the child's stdin concurrently. The
-/// returned response owns the child + the hydrated workspace via
-/// [`StreamingGit`], so neither is torn down until the body is fully drained.
-///
-/// **Read-path only.** Errors after the response head is sent cannot change
-/// the status code (it's already 200), which is exactly git's smart-HTTP
-/// contract: protocol-level failures are reported in-band within the pack
-/// stream, not via HTTP status. The buffered [`run_git_at`] stays the push
-/// path's runner precisely because the fence needs the bytes in hand before
-/// committing to a status.
-#[allow(clippy::result_large_err)]
-fn stream_git_read(
-    repo: HydratedRepo,
-    service: &'static str,
-    extra_args: &[&str],
-    body: Body,
-    prefix: Vec<u8>,
-    content_type: String,
-) -> Result<Response, Response> {
-    let mut cmd = Command::new("git");
-    cmd.arg(service).arg("--stateless-rpc");
-    for a in extra_args {
-        cmd.arg(a);
-    }
-    cmd.arg(repo.path())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    harden_git_env(&mut cmd);
-
-    let mut child = cmd.spawn().map_err(|e| {
-        error!(error = %e, service = %service, "git subprocess failed to spawn");
-        (StatusCode::INTERNAL_SERVER_ERROR, "git error").into_response()
-    })?;
-
-    // Pump the request body into git's stdin, then close it (EOF). Detached:
-    // the task ends on its own when the body ends or the write fails.
-    let mut stdin = child.stdin.take().expect("stdin piped");
-    tokio::spawn(async move {
-        use futures_util::StreamExt;
-        let mut stream = body.into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    if tokio::io::AsyncWriteExt::write_all(&mut stdin, &bytes)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        drop(stdin); // close stdin → EOF for git
-    });
-
-    let stdout = child.stdout.take().expect("stdout piped");
-    let git_stream = StreamingGit {
-        inner: tokio_util::io::ReaderStream::new(stdout),
-        _child: child,
-        _repo: repo,
-    };
-
-    // Prepend any protocol header (info/refs) ahead of git's stdout. The
-    // prefix is a single ready chunk; the rest streams from the subprocess.
-    let prefix_stream =
-        futures_util::stream::once(
-            async move { Ok::<_, std::io::Error>(bytes::Bytes::from(prefix)) },
-        );
-    let body_stream = futures_util::StreamExt::chain(prefix_stream, git_stream);
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(body_stream))
-        .unwrap())
 }
 
 /// Build the canonical `application/x-git-{service}-result` response from
