@@ -198,7 +198,7 @@ export async function queryEventsHttp(
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: makeNip98AuthHeader(url, "POST"),
+      Authorization: await makeNip98AuthHeader(url, "POST"),
     },
     body: JSON.stringify([filter]),
   });
