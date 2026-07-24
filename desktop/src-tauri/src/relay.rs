@@ -371,6 +371,170 @@ pub async fn query_relay_at_with_keys(
     parse_json_response(response).await
 }
 
+// ── HTTP bridge: POST /count ────────────────────────────────────────────────
+
+/// Execute a one-shot count via the relay's HTTP bridge (`POST /count`).
+///
+/// Returns the raw JSON body (`{"count": N}`). Used by the profile writers to
+/// disambiguate "genuinely no profile" from "empty read while a profile exists",
+/// so a transient read miss can never clobber an existing kind:0.
+pub async fn count_relay(
+    state: &AppState,
+    filters: &[serde_json::Value],
+) -> Result<String, String> {
+    count_relay_at(state, &relay_api_base_url_with_override(state), filters).await
+}
+
+/// Like [`count_relay`] but targets an explicit HTTP API base URL.
+pub async fn count_relay_at(
+    state: &AppState,
+    api_base_url: &str,
+    filters: &[serde_json::Value],
+) -> Result<String, String> {
+    let url = format!("{}/count", api_base_url);
+    let body_bytes =
+        serde_json::to_vec(filters).map_err(|e| format!("filter serialization failed: {e}"))?;
+    let auth = build_nip98_auth_header(&Method::POST, &url, &body_bytes, state)?;
+
+    let response = state
+        .http_client
+        .post(&url)
+        .header("Authorization", auth)
+        .header("Content-Type", "application/json")
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|e| classify_request_error(&e))?;
+
+    if !response.status().is_success() {
+        return Err(relay_error_message(response).await);
+    }
+
+    response
+        .text()
+        .await
+        .map_err(|e| format!("failed to read count response: {e}"))
+}
+
+// ── Profile read-merge (clobber-safe) ───────────────────────────────────────
+
+/// The profile fields that populate a kind:0 event after merging over the
+/// current profile.
+pub(crate) struct MergedProfile {
+    pub display_name: Option<String>,
+    pub name: Option<String>,
+    pub picture: Option<String>,
+    pub about: Option<String>,
+    pub nip05: Option<String>,
+}
+
+/// Merge caller-supplied fields over the current kind:0 profile content.
+///
+/// Caller fields win; every omitted field falls back to the current profile so
+/// it is carried forward rather than dropped (kind:0 is absolute state — an
+/// omitted field is erased on the relay). `name` (username) is always carried
+/// from the current profile; it is not a caller input on these paths.
+pub(crate) fn merge_profile_content(
+    current: &serde_json::Map<String, serde_json::Value>,
+    display_name: Option<&str>,
+    avatar_url: Option<&str>,
+    about: Option<&str>,
+    nip05: Option<&str>,
+) -> MergedProfile {
+    let cur = |key: &str| {
+        current
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    MergedProfile {
+        display_name: display_name
+            .map(str::to_string)
+            .or_else(|| cur("display_name")),
+        name: cur("name"),
+        picture: avatar_url.map(str::to_string).or_else(|| cur("picture")),
+        about: about.map(str::to_string).or_else(|| cur("about")),
+        nip05: nip05.map(str::to_string).or_else(|| cur("nip05")),
+    }
+}
+
+/// Parse a kind:0 event's content into a JSON object, failing closed.
+///
+/// Aborts rather than returning an empty profile if the content is not valid
+/// JSON or not an object — we refuse to overwrite a profile we cannot read.
+pub(crate) fn parse_profile_content(
+    event: &nostr::Event,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let content: serde_json::Value = serde_json::from_str(&event.content).map_err(|e| {
+        format!(
+            "existing kind:0 profile content is not valid JSON ({e}); refusing to write \
+             to avoid clobbering it"
+        )
+    })?;
+    content.as_object().cloned().ok_or_else(|| {
+        "existing kind:0 profile content is not a JSON object; refusing to write to avoid \
+         clobbering it"
+            .to_string()
+    })
+}
+
+/// Interpret the COUNT cross-check for an empty profile read, failing closed.
+///
+/// `Ok(empty)` ONLY when the relay authoritatively reports zero kind:0 events (a
+/// genuinely new key). A positive count means the profile exists and the empty
+/// read was a race; an unparseable/absent count cannot confirm absence. Both
+/// refuse the write rather than merge against `{}`.
+pub(crate) fn interpret_empty_with_count(
+    count_raw: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let value: serde_json::Value = serde_json::from_str(count_raw)
+        .map_err(|e| format!("failed to parse profile count ({e})"))?;
+    match value.get("count").and_then(|v| v.as_u64()) {
+        Some(0) => Ok(serde_json::Map::new()),
+        Some(n) => Err(format!(
+            "profile read came back empty but the relay reports {n} kind:0 event(s) for \
+             this key — refusing to write to avoid clobbering the existing profile \
+             (read-race); retry"
+        )),
+        None => Err(format!(
+            "could not confirm profile absence: unexpected count response ({count_raw}); \
+             refusing to write to avoid clobbering an existing profile"
+        )),
+    }
+}
+
+/// Read the current kind:0 profile for `pubkey` at `api_base_url`, failing
+/// CLOSED: returns the parsed profile object when one exists, an empty map only
+/// when the relay confirms none exists (count == 0), and `Err` on any ambiguous
+/// or failed read. The caller merges its fields over the result.
+pub(crate) async fn fetch_current_profile_fail_closed(
+    state: &AppState,
+    api_base_url: &str,
+    pubkey: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let filter = serde_json::json!({
+        "kinds": [0],
+        "authors": [pubkey],
+        "limit": 1
+    });
+    let events = query_relay_at(state, api_base_url, std::slice::from_ref(&filter)).await?;
+    if let Some(event) = events.first() {
+        return parse_profile_content(event);
+    }
+    // Empty read — disambiguate "genuinely new key" from "read-race" via COUNT.
+    let count_raw = count_relay_at(state, api_base_url, std::slice::from_ref(&filter)).await?;
+    interpret_empty_with_count(&count_raw)
+}
+
+/// Like [`fetch_current_profile_fail_closed`] but targets the workspace default
+/// relay (with override) — used for the user's own profile.
+pub(crate) async fn fetch_current_own_profile_fail_closed(
+    state: &AppState,
+    pubkey: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    fetch_current_profile_fail_closed(state, &relay_api_base_url_with_override(state), pubkey).await
+}
+
 // ── Command response parsing ────────────────────────────────────────────────
 
 /// Parse a command-event OK message of the form `"response:<json>"`.
@@ -400,11 +564,16 @@ pub fn parse_command_response<T: DeserializeOwned>(message: &str) -> Result<T, S
 /// same wire format.
 fn build_profile_event(
     agent_keys: &nostr::Keys,
-    display_name: &str,
-    avatar_url: Option<&str>,
+    display_name: Option<&str>,
+    name: Option<&str>,
+    picture: Option<&str>,
+    about: Option<&str>,
+    nip05: Option<&str>,
     auth_tag_json: Option<&str>,
 ) -> Result<nostr::Event, String> {
-    let builder = crate::events::build_profile(Some(display_name), None, avatar_url, None, None)?;
+    // Callers pass ALREADY-MERGED fields (see `merge_profile_content`): whatever is
+    // absent here will be cleared on the relay, since kind:0 is absolute state.
+    let builder = crate::events::build_profile(display_name, name, picture, about, nip05)?;
 
     let builder = if let Some(tag_json) = auth_tag_json {
         // Bridge nostr 0.37 PublicKey → nostr 0.36 PublicKey via hex encoding.
@@ -446,12 +615,31 @@ pub async fn sync_managed_agent_profile(
     auth_tag: Option<&str>, // NIP-OA auth tag JSON
 ) -> Result<(), String> {
     crate::relay_admission::wait_for_rate_limit().await;
+    let base_url = relay_http_base_url(relay_url);
+
+    // Read-merge-write, failing CLOSED. Fetch the agent's current kind:0 and carry
+    // forward every field this sync does not set (about, nip05, the username `name`
+    // — and the avatar when `avatar_url` is None). kind:0 is absolute state, so a
+    // bare publish would erase them; abort loudly rather than clobber on an
+    // ambiguous read (empty-while-a-profile-exists, unparseable content, …).
+    let agent_pubkey = agent_keys.public_key().to_hex();
+    let current = fetch_current_profile_fail_closed(state, &base_url, &agent_pubkey).await?;
+    let merged = merge_profile_content(&current, Some(display_name), avatar_url, None, None);
+
     // Build a signed kind:0 profile event (with optional NIP-OA auth tag).
-    let event = build_profile_event(agent_keys, display_name, avatar_url, auth_tag)?;
+    let event = build_profile_event(
+        agent_keys,
+        merged.display_name.as_deref(),
+        merged.name.as_deref(),
+        merged.picture.as_deref(),
+        merged.about.as_deref(),
+        merged.nip05.as_deref(),
+        auth_tag,
+    )?;
     let event_json = event.as_json();
     let body_bytes = event_json.into_bytes();
 
-    let url = format!("{}/events", relay_http_base_url(relay_url));
+    let url = format!("{}/events", base_url);
     let auth = build_nip98_auth_header_for_keys(agent_keys, &Method::POST, &url, &body_bytes)?;
 
     let mut request = state
@@ -642,7 +830,8 @@ pub async fn submit_signed_event_with_keys(
 mod tests {
     use super::{
         build_profile_event, classify_intercepted_response, effective_agent_relay_url,
-        extract_retry_in_hint, parse_command_response, relay_http_base_url,
+        extract_retry_in_hint, interpret_empty_with_count, merge_profile_content,
+        parse_command_response, parse_profile_content, relay_http_base_url,
         MALFORMED_RESPONSE_MESSAGE,
     };
     use serde::Deserialize;
@@ -971,8 +1160,16 @@ mod tests {
     fn profile_event_with_valid_auth_tag() {
         let agent_keys = nostr::Keys::generate();
         let tag_json = make_valid_auth_tag(&agent_keys);
-        let event = build_profile_event(&agent_keys, "TestBot", None, Some(&tag_json))
-            .expect("should succeed with a valid auth tag");
+        let event = build_profile_event(
+            &agent_keys,
+            Some("TestBot"),
+            None,
+            None,
+            None,
+            None,
+            Some(&tag_json),
+        )
+        .expect("should succeed with a valid auth tag");
 
         // Exactly one "auth" tag must be present.
         let auth_tags: Vec<_> = event
@@ -989,7 +1186,7 @@ mod tests {
     #[test]
     fn profile_event_without_auth_tag() {
         let agent_keys = nostr::Keys::generate();
-        let event = build_profile_event(&agent_keys, "TestBot", None, None)
+        let event = build_profile_event(&agent_keys, Some("TestBot"), None, None, None, None, None)
             .expect("should succeed without an auth tag");
 
         // No "auth" tags should be present.
@@ -1008,11 +1205,102 @@ mod tests {
         let agent_keys = nostr::Keys::generate();
         // Structurally valid JSON array but with a bogus signature — verification must fail.
         let bad_json = format!(r#"["auth","{}","","{}"]"#, "a".repeat(64), "b".repeat(128));
-        let result = build_profile_event(&agent_keys, "TestBot", None, Some(&bad_json));
+        let result = build_profile_event(
+            &agent_keys,
+            Some("TestBot"),
+            None,
+            None,
+            None,
+            None,
+            Some(&bad_json),
+        );
         assert!(result.is_err(), "should reject an invalid auth tag");
         assert!(
             result.unwrap_err().contains("verification failed"),
             "error message should mention verification failure"
         );
+    }
+
+    // ── clobber-safety: read-merge + fail-closed (ported from buzz-cli) ──
+
+    fn obj(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object()
+            .expect("test fixture must be an object")
+            .clone()
+    }
+
+    #[test]
+    fn merge_preserves_omitted_picture_about_nip05_name() {
+        // A managed-agent sync sets only display_name (+ maybe avatar); about /
+        // nip05 / username must survive. This is the "profiles overwritten" scar.
+        let current = obj(serde_json::json!({
+            "display_name": "old",
+            "name": "agentuser",
+            "picture": "https://relay/av.png",
+            "about": "does things",
+            "nip05": "a@relay"
+        }));
+        let merged = merge_profile_content(&current, Some("new name"), None, None, None);
+        assert_eq!(merged.display_name.as_deref(), Some("new name"));
+        assert_eq!(merged.picture.as_deref(), Some("https://relay/av.png"));
+        assert_eq!(merged.about.as_deref(), Some("does things"));
+        assert_eq!(merged.nip05.as_deref(), Some("a@relay"));
+        assert_eq!(merged.name.as_deref(), Some("agentuser"));
+    }
+
+    #[test]
+    fn merge_caller_avatar_wins_else_carried_forward() {
+        let current = obj(serde_json::json!({"picture": "old.png"}));
+        assert_eq!(
+            merge_profile_content(&current, Some("n"), Some("new.png"), None, None)
+                .picture
+                .as_deref(),
+            Some("new.png")
+        );
+        assert_eq!(
+            merge_profile_content(&current, Some("n"), None, None, None)
+                .picture
+                .as_deref(),
+            Some("old.png")
+        );
+    }
+
+    #[test]
+    fn merge_on_new_key_uses_caller_fields_only() {
+        let empty = serde_json::Map::new();
+        let merged = merge_profile_content(&empty, Some("n"), Some("p"), None, None);
+        assert_eq!(merged.display_name.as_deref(), Some("n"));
+        assert_eq!(merged.picture.as_deref(), Some("p"));
+        assert!(merged.about.is_none() && merged.nip05.is_none() && merged.name.is_none());
+    }
+
+    #[test]
+    fn count_zero_confirms_new_key_permits_fresh_write() {
+        assert!(interpret_empty_with_count(r#"{"count":0}"#)
+            .expect("count 0 is safe")
+            .is_empty());
+    }
+
+    #[test]
+    fn empty_read_but_count_positive_is_rejected_as_read_race() {
+        assert!(interpret_empty_with_count(r#"{"count":1}"#).is_err());
+        assert!(interpret_empty_with_count(r#"{"count":7}"#).is_err());
+    }
+
+    #[test]
+    fn unconfirmable_count_is_rejected() {
+        assert!(interpret_empty_with_count("not json").is_err());
+        assert!(interpret_empty_with_count("{}").is_err());
+    }
+
+    #[test]
+    fn parse_profile_content_reads_object() {
+        let keys = nostr::Keys::generate();
+        let event = crate::events::build_profile(Some("n"), None, Some("p"), None, None)
+            .expect("build_profile")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let map = parse_profile_content(&event).expect("valid content parses");
+        assert_eq!(map.get("picture").and_then(|v| v.as_str()), Some("p"));
     }
 }

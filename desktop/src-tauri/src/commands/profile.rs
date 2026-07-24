@@ -11,8 +11,8 @@ use crate::{
     models::{ProfileInfo, SearchUsersResponse, UserNotesResponse, UsersBatchResponse},
     nostr_convert,
     relay::{
-        query_relay, query_relay_at_with_keys, relay_http_base_url, submit_event,
-        submit_event_at_with_keys,
+        fetch_current_own_profile_fail_closed, merge_profile_content, query_relay,
+        query_relay_at_with_keys, relay_http_base_url, submit_event, submit_event_at_with_keys,
     },
 };
 
@@ -44,40 +44,28 @@ pub async fn update_profile(
     nip05_handle: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ProfileInfo, String> {
-    // Read-merge-write: kind 0 is a full profile snapshot.
+    // Read-merge-write, failing CLOSED: kind 0 is a full profile snapshot, so a
+    // transient empty/malformed read must NOT blank the fields the caller omits.
+    // `fetch_current_own_profile_fail_closed` aborts on an ambiguous read (empty
+    // while the relay reports a profile exists, unparseable content, …) rather
+    // than merge against an empty profile — the old `unwrap_or(Null)` clobber.
     let my_pubkey = current_pubkey_hex(&state)?;
-    let prior_events = query_relay(
-        &state,
-        &[serde_json::json!({
-            "kinds": [0],
-            "authors": [my_pubkey],
-            "limit": 1
-        })],
-    )
-    .await?;
+    let current = fetch_current_own_profile_fail_closed(&state, &my_pubkey).await?;
+    let merged = merge_profile_content(
+        &current,
+        display_name.as_deref(),
+        avatar_url.as_deref(),
+        about.as_deref(),
+        nip05_handle.as_deref(),
+    );
 
-    // Pull the current content as a JSON object so we can merge with
-    // the caller's overrides.
-    let current: Value = prior_events
-        .first()
-        .and_then(|ev| serde_json::from_str::<Value>(&ev.content).ok())
-        .unwrap_or(Value::Null);
-
-    let dn = display_name
-        .as_deref()
-        .or_else(|| current.get("display_name").and_then(Value::as_str));
-    let name = current.get("name").and_then(Value::as_str);
-    let picture = avatar_url
-        .as_deref()
-        .or_else(|| current.get("picture").and_then(Value::as_str));
-    let ab = about
-        .as_deref()
-        .or_else(|| current.get("about").and_then(Value::as_str));
-    let nip05 = nip05_handle
-        .as_deref()
-        .or_else(|| current.get("nip05").and_then(Value::as_str));
-
-    let builder = events::build_profile(dn, name, picture, ab, nip05)?;
+    let builder = events::build_profile(
+        merged.display_name.as_deref(),
+        merged.name.as_deref(),
+        merged.picture.as_deref(),
+        merged.about.as_deref(),
+        merged.nip05.as_deref(),
+    )?;
     submit_event(builder, &state).await?;
 
     // Re-fetch to return canonical profile.

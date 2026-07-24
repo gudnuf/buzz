@@ -798,8 +798,7 @@ impl BuzzClient {
     }
 
     /// Execute a one-shot count via the HTTP bridge.
-    /// Returns the count as a JSON string.
-    #[allow(dead_code)]
+    /// Returns the count as a JSON string (`{"count": N}`).
     pub async fn count(&self, filter: &serde_json::Value) -> Result<String, CliError> {
         let url = format!("{}/count", self.relay_url);
         let body = bytes::Bytes::from(
