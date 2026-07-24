@@ -49,6 +49,11 @@ use crate::conformance::{
     state_for_request, EmitGuard, TraceAction, Verdict,
 };
 
+const KIND_MOBEE_JOB_RECEIPT: u32 = 3400;
+const KIND_MOBEE_JOB_OFFER: u32 = 5109;
+const KIND_MOBEE_JOB_RESULT: u32 = 6109;
+const KIND_MOBEE_JOB_FEEDBACK: u32 = 7000;
+
 /// How the HTTP caller authenticated (for [`IngestAuth::Http`]).
 #[derive(Debug, Clone)]
 pub enum HttpAuthMethod {
@@ -192,9 +197,27 @@ fn map_push_accept_error(error: super::push_lease::AcceptError) -> IngestError {
     }
 }
 
+/// True when `BUZZ_OPEN_INGEST=true|1` is set at process start. Read once via
+/// `OnceLock` — the flag never changes at runtime. When enabled, the catch-all
+/// arm of `required_scope_for_kind` maps unknown event kinds to
+/// `Scope::MessagesWrite` instead of rejecting them, turning the relay into an
+/// open ingest surface (paired with `BUZZ_REQUIRE_RELAY_MEMBERSHIP=false` and
+/// `BUZZ_REQUIRE_AUTH_TOKEN=false` for an anonymous open relay). Off by default
+/// — every other production configuration keeps the strict allowlist.
+fn open_ingest_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("BUZZ_OPEN_INGEST")
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false)
+    })
+}
+
 /// Determine the required scope for a given event kind.
 ///
-/// Returns `Err` for unknown kinds — the relay rejects them.
+/// Returns `Err` for unknown kinds — the relay rejects them. When
+/// `BUZZ_OPEN_INGEST=true` is set, the catch-all instead maps unknown kinds to
+/// `Scope::MessagesWrite`, allowing an anonymous open relay to accept them.
 fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static str> {
     match kind {
         KIND_PROFILE => Ok(Scope::UsersWrite),
@@ -300,7 +323,18 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         KIND_DM_OPEN | KIND_DM_ADD_MEMBER | KIND_DM_HIDE => Ok(Scope::MessagesWrite),
         KIND_WORKFLOW_DEF | KIND_WORKFLOW_TRIGGER => Ok(Scope::MessagesWrite),
         KIND_APPROVAL_GRANT | KIND_APPROVAL_DENY => Ok(Scope::MessagesWrite),
-        _ => Err("restricted: unknown event kind"),
+        // Mobee job loop: offer, result, feedback/claim/accept, co-signed receipt.
+        KIND_MOBEE_JOB_OFFER
+        | KIND_MOBEE_JOB_RESULT
+        | KIND_MOBEE_JOB_FEEDBACK
+        | KIND_MOBEE_JOB_RECEIPT => Ok(Scope::MessagesWrite),
+        _ => {
+            if open_ingest_enabled() {
+                Ok(Scope::MessagesWrite)
+            } else {
+                Err("restricted: unknown event kind")
+            }
+        }
     }
 }
 
@@ -2695,6 +2729,23 @@ mod tests {
                 required_scope_for_kind(kind, &dummy).unwrap(),
                 Scope::MessagesWrite,
                 "kind {kind} should require MessagesWrite scope"
+            );
+        }
+    }
+
+    #[test]
+    fn mobee_job_kinds_require_messages_write_scope() {
+        let dummy = make_dummy_event();
+        for kind in [
+            KIND_MOBEE_JOB_OFFER,
+            KIND_MOBEE_JOB_RESULT,
+            KIND_MOBEE_JOB_FEEDBACK,
+            KIND_MOBEE_JOB_RECEIPT,
+        ] {
+            assert_eq!(
+                required_scope_for_kind(kind, &dummy).unwrap(),
+                Scope::MessagesWrite,
+                "Mobee kind {kind} should require MessagesWrite scope"
             );
         }
     }

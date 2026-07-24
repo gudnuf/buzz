@@ -4,7 +4,6 @@ import {
   Check,
   Copy,
   ExternalLink,
-  MessageSquare,
   Users,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -114,6 +113,8 @@ function RepoTabs({
   repoId,
   treeEntries,
   treeLoading,
+  treePath,
+  onNavigate,
   commits,
   commitsLoading,
   readme,
@@ -123,6 +124,8 @@ function RepoTabs({
   repoId: string;
   treeEntries: TreeEntry[] | undefined;
   treeLoading: boolean;
+  treePath: string;
+  onNavigate: (path: string) => void;
   commits: CommitInfo[] | undefined;
   commitsLoading: boolean;
   readme: ReadmeResult | null | undefined;
@@ -167,8 +170,13 @@ function RepoTabs({
             isLoading={treeLoading}
             repoId={repoId}
             preview={preview}
+            basePath={treePath}
+            onNavigate={onNavigate}
           />
-          <RepoReadmeSection readme={readme} isLoading={readmeLoading} />
+          {/* README is a repo-root concept — only surface it at the root. */}
+          {treePath === "" && (
+            <RepoReadmeSection readme={readme} isLoading={readmeLoading} />
+          )}
         </>
       )}
       {tab === "commits" && (
@@ -202,11 +210,19 @@ export function RepoDetailPage() {
   const repoName = repo?.id ?? "";
   const browseOwner = showMockRepo ? "" : owner;
 
+  // Current directory within the tree ("" = repo root). Client-side only:
+  // clicking a folder re-reads the tree at this path. Reset when the repo
+  // changes (the route param can change without remounting this component).
+  const [treePath, setTreePath] = useState("");
+  useEffect(() => {
+    setTreePath("");
+  }, [repoId]);
+
   const {
     data: fetchedTreeEntries,
     isLoading: isTreeLoading,
     error: treeError,
-  } = useGitTree(browseOwner, repoName, defaultRef);
+  } = useGitTree(browseOwner, repoName, defaultRef, treePath);
   const {
     data: fetchedCommits,
     isLoading: areCommitsLoading,
@@ -317,6 +333,8 @@ export function RepoDetailPage() {
           repoId={repoId}
           treeEntries={treeEntries}
           treeLoading={treeLoading}
+          treePath={treePath}
+          onNavigate={setTreePath}
           commits={commits}
           commitsLoading={commitsLoading}
           readme={readme}
@@ -338,14 +356,21 @@ export function RepoDetailPage() {
           </div>
         )}
 
-        {/* External link — validate scheme to prevent javascript: XSS */}
+        {/* External "web" link (NIP-34 `web` tag). Validate the scheme to
+            prevent javascript: XSS, and suppress git-transport URLs
+            (`…/<repo>.git`): those are clone endpoints, not browsable pages,
+            so following one hits the smart-HTTP transport and 404s. The clone
+            URL is already offered above with a copy button, so a `.git` web
+            tag would just be a broken duplicate. */}
         {(() => {
           if (!repo.webUrl) return null;
           let safe: string | null = null;
           try {
-            safe = /^https?:/.test(new URL(repo.webUrl).protocol)
-              ? repo.webUrl
-              : null;
+            const u = new URL(repo.webUrl);
+            safe =
+              /^https?:/.test(u.protocol) && !u.pathname.endsWith(".git")
+                ? repo.webUrl
+                : null;
           } catch {
             safe = null;
           }
@@ -366,21 +391,9 @@ export function RepoDetailPage() {
           );
         })()}
 
-        {/* Channel link */}
-        {repo.channelId && (
-          <div className="mt-8">
-            <Button
-              variant="outline"
-              className="border-black/10 bg-white text-black hover:bg-black/5 dark:border-white/10 dark:bg-white/5 dark:text-white dark:hover:bg-white/10"
-              asChild
-            >
-              <a href={`/channels/${repo.channelId}`}>
-                <MessageSquare className="h-4 w-4" />
-                View channel
-              </a>
-            </Button>
-          </div>
-        )}
+        {/* No in-app "View channel" link: the web client is a repo browser
+            with no /channels route, so linking there rendered a Not Found
+            page. Channels live in the Buzz desktop app. */}
       </div>
 
       {/* Sidebar */}

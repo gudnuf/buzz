@@ -5,7 +5,11 @@
 //! - `POST /git/{owner}/{repo}/git-upload-pack` — clone/fetch
 //! - `POST /git/{owner}/{repo}/git-receive-pack` — push
 //!
-//! Auth: NIP-98 on all routes (clone + push). No public repos for v1.
+//! Auth: NIP-98 on all routes (clone + push). Relay membership is additionally
+//! required on every route by default; the READ routes (`info/refs` +
+//! `git-upload-pack`) drop ONLY the membership requirement — NIP-98 still
+//! enforced — when `config.git_public_read` is enabled. Push always requires
+//! membership.
 //! Transport: shells out to `git --stateless-rpc` with `env_clear()`.
 
 use std::future::Future;
@@ -80,128 +84,171 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
         parts: &mut axum::http::request::Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let method = parts.method.as_str();
+        // Non-read git routes (push + anything else) always require membership.
+        authenticate_git(parts, state, true).await
+    }
+}
 
-        let auth_header = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                Response::builder()
-                    .status(StatusCode::UNAUTHORIZED)
-                    .header(
-                        "WWW-Authenticate",
-                        format!("Nostr realm=\"buzz\", method=\"{method}\""),
-                    )
-                    .body(Body::from("missing Authorization header"))
-                    .unwrap()
-            })?;
+/// NIP-98 auth extractor for git READ routes (`info/refs`, `git-upload-pack` —
+/// clone/fetch). Identical to [`GitAuth`], including full NIP-98 signature
+/// verification, EXCEPT that when `config.git_public_read` is enabled the
+/// relay-membership (NIP-43) requirement is lifted for these READ routes only.
+/// Push (`git-receive-pack`) always uses [`GitAuth`] and stays member-gated.
+/// Flag off ⇒ `require_membership == true` ⇒ behavior identical to [`GitAuth`].
+pub struct GitReadAuth(pub GitAuth);
 
-        let token = auth_header.strip_prefix("Nostr ").ok_or_else(|| {
+impl axum::extract::FromRequestParts<Arc<AppState>> for GitReadAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let require_membership = !state.config.git_public_read;
+        authenticate_git(parts, state, require_membership)
+            .await
+            .map(GitReadAuth)
+    }
+}
+
+/// Shared NIP-98 authentication for all git smart-HTTP routes.
+///
+/// ALWAYS verifies the NIP-98 `Authorization: Nostr` token (base64 decode,
+/// host-bound `u`-tag URL match against the server-resolved tenant, ±60s
+/// timestamp window). `require_membership` gates ONLY the relay-membership
+/// (NIP-43) check: git READ routes pass `false` when `config.git_public_read`
+/// is enabled; every other caller passes `true`.
+async fn authenticate_git(
+    parts: &mut axum::http::request::Parts,
+    state: &Arc<AppState>,
+    require_membership: bool,
+) -> Result<GitAuth, Response> {
+    let method = parts.method.as_str();
+
+    let auth_header = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
             Response::builder()
                 .status(StatusCode::UNAUTHORIZED)
                 .header(
                     "WWW-Authenticate",
                     format!("Nostr realm=\"buzz\", method=\"{method}\""),
                 )
-                .body(Body::from("expected Authorization: Nostr <base64>"))
+                .body(Body::from("missing Authorization header"))
                 .unwrap()
         })?;
 
-        let event_bytes = base64::engine::general_purpose::STANDARD
-            .decode(token)
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token))
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid base64").into_response())?;
-        let event_json = String::from_utf8(event_bytes)
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid utf-8").into_response())?;
+    let token = auth_header.strip_prefix("Nostr ").ok_or_else(|| {
+        Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(
+                "WWW-Authenticate",
+                format!("Nostr realm=\"buzz\", method=\"{method}\""),
+            )
+            .body(Body::from("expected Authorization: Nostr <base64>"))
+            .unwrap()
+    })?;
 
-        // Row zero for Git HTTP: bind the request Host to a server-resolved
-        // tenant before URL verification. We still do not trust forwarded
-        // headers; the signed `u` tag is checked against the host that resolved
-        // through the authoritative communities table, not a deployment-global
-        // `config.relay_url` and not any client-supplied community value.
-        let raw_host = parts
-            .headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let tenant = crate::tenant::bind_community(&state.db, raw_host)
-            .await
-            .map_err(|_| (StatusCode::NOT_FOUND, "repository not found").into_response())?;
-        let expected_url = git_expected_url(
-            &state.config.relay_url,
-            &tenant,
-            parts
-                .uri
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or(parts.uri.path()),
-        )
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "unrecognized git endpoint").into_response())?;
+    let event_bytes = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token))
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid base64").into_response())?;
+    let event_json = String::from_utf8(event_bytes)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid utf-8").into_response())?;
 
-        // Repo-root URL verification.
-        //
-        // The credential helper signs a NIP-98 token with:
-        //   u = <repo-root>   (e.g., http://host/git/{owner}/{repo})
-        //
-        // Git's credential protocol does NOT pass query strings to helpers, so
-        // service-scoping (`?service=...`) cannot be implemented at the NIP-98
-        // level without protocol changes. The token is repo-scoped, not service-scoped.
-        //
-        // Security is still provided by:
-        // - ±60s timestamp window (limits replay)
-        // - HTTPS in production (prevents token theft)
-        // - Pre-receive hook for push authorization (role + protection rules)
-        // - Endpoint routing (clone/push are different HTTP paths)
+    // Row zero for Git HTTP: bind the request Host to a server-resolved
+    // tenant before URL verification. We still do not trust forwarded
+    // headers; the signed `u` tag is checked against the host that resolved
+    // through the authoritative communities table, not a deployment-global
+    // `config.relay_url` and not any client-supplied community value.
+    let raw_host = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "repository not found").into_response())?;
+    let expected_url = git_expected_url(
+        &state.config.relay_url,
+        &tenant,
+        parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or(parts.uri.path()),
+    )
+    .ok_or_else(|| (StatusCode::BAD_REQUEST, "unrecognized git endpoint").into_response())?;
 
-        // Skip HTTP method check for git routes.
-        //
-        // Git's credential helper signs with `method=GET` (the initial /info/refs request)
-        // then reuses the token for POST (pack data). Method binding can't work here.
-        //
-        // Security is provided by: service-binding in the URL (clone vs push scoped),
-        // ±60s timestamp, and the pre-receive hook for push authorization.
-        // We pass the method from the event itself so verify_nip98_event always accepts.
-        let event_method = serde_json::from_str::<serde_json::Value>(&event_json)
-            .ok()
-            .and_then(|v| {
-                v["tags"]
-                    .as_array()?
-                    .iter()
-                    .find(|t| t[0].as_str() == Some("method"))?[1]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| method.to_owned());
+    // Repo-root URL verification.
+    //
+    // The credential helper signs a NIP-98 token with:
+    //   u = <repo-root>   (e.g., http://host/git/{owner}/{repo})
+    //
+    // Git's credential protocol does NOT pass query strings to helpers, so
+    // service-scoping (`?service=...`) cannot be implemented at the NIP-98
+    // level without protocol changes. The token is repo-scoped, not service-scoped.
+    //
+    // Security is still provided by:
+    // - ±60s timestamp window (limits replay)
+    // - HTTPS in production (prevents token theft)
+    // - Pre-receive hook for push authorization (role + protection rules)
+    // - Endpoint routing (clone/push are different HTTP paths)
 
-        // SECURITY: method intentionally not verified for git routes. The tautological
-        // check (event.method == event.method) is deliberate — see comment block above.
-        // Git's credential protocol signs once with GET and reuses for POST. The URL tag
-        // provides the real security boundary (±60s timestamp + URL lock + HTTPS).
+    // Skip HTTP method check for git routes.
+    //
+    // Git's credential helper signs with `method=GET` (the initial /info/refs request)
+    // then reuses the token for POST (pack data). Method binding can't work here.
+    //
+    // Security is provided by: service-binding in the URL (clone vs push scoped),
+    // ±60s timestamp, and the pre-receive hook for push authorization.
+    // We pass the method from the event itself so verify_nip98_event always accepts.
+    let event_method = serde_json::from_str::<serde_json::Value>(&event_json)
+        .ok()
+        .and_then(|v| {
+            v["tags"]
+                .as_array()?
+                .iter()
+                .find(|t| t[0].as_str() == Some("method"))?[1]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| method.to_owned());
 
-        // body=None: can't buffer streaming pack data to verify payload hash.
-        // Token is time-bounded (±60s) and URL-locked — acceptable trade-off.
-        let pubkey =
-            buzz_auth::nip98::verify_nip98_event(&event_json, &expected_url, &event_method, None)
-                .map_err(|e| {
+    // SECURITY: method intentionally not verified for git routes. The tautological
+    // check (event.method == event.method) is deliberate — see comment block above.
+    // Git's credential protocol signs once with GET and reuses for POST. The URL tag
+    // provides the real security boundary (±60s timestamp + URL lock + HTTPS).
+
+    // body=None: can't buffer streaming pack data to verify payload hash.
+    // Token is time-bounded (±60s) and URL-locked — acceptable trade-off.
+    let pubkey =
+        buzz_auth::nip98::verify_nip98_event(&event_json, &expected_url, &event_method, None)
+            .map_err(|e| {
                 warn!(error = %e, "git NIP-98 auth failed");
                 (StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response()
             })?;
 
-        // NOTE: NIP-98 event-ID dedup intentionally NOT implemented here.
-        // Git's credential protocol reuses one signed token across multiple requests
-        // in a session (info_refs GET → upload-pack/receive-pack POST). Rejecting
-        // replayed event IDs would break normal clone/push operations.
-        // The ±60s timestamp window + URL scoping + HTTPS transport provide sufficient
-        // replay protection for v1. Per-request signing requires protocol changes.
+    // NOTE: NIP-98 event-ID dedup intentionally NOT implemented here.
+    // Git's credential protocol reuses one signed token across multiple requests
+    // in a session (info_refs GET → upload-pack/receive-pack POST). Rejecting
+    // replayed event IDs would break normal clone/push operations.
+    // The ±60s timestamp window + URL scoping + HTTPS transport provide sufficient
+    // replay protection for v1. Per-request signing requires protocol changes.
 
+    // Relay membership gate (NIP-43). Skipped ONLY for public git READ
+    // routes when `config.git_public_read` is enabled (see `GitReadAuth`);
+    // the NIP-98 signature check above always runs. Push and every other
+    // caller pass `require_membership = true`, leaving this gate unchanged.
+    //
+    // Git cannot carry a standalone x-auth-tag header through the credential-
+    // helper protocol, so agents attach their NIP-OA attestation to the signed
+    // NIP-98 event (upstream #2120), matching the WebSocket NIP-42 flow.
+    if require_membership {
         let event: nostr::Event = serde_json::from_str(&event_json)
             .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid auth event").into_response())?;
-
-        // Relay membership gate (NIP-43). Git cannot carry a standalone
-        // x-auth-tag header through the credential-helper protocol, so agents
-        // attach their NIP-OA attestation to the signed NIP-98 event, matching
-        // the WebSocket NIP-42 flow.
         let event_auth_tag = crate::handlers::auth::extract_auth_tag_json(&event);
         let header_auth_tag = parts
             .headers
@@ -220,9 +267,9 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
             warn!(pubkey = %pubkey.to_hex(), "git: relay membership denied");
             return Err((StatusCode::FORBIDDEN, "restricted: not a relay member").into_response());
         }
-
-        Ok(GitAuth { pubkey, tenant })
     }
+
+    Ok(GitAuth { pubkey, tenant })
 }
 
 /// Construct the repo-root NIP-98 `u` URL expected for a git HTTP request.
@@ -538,7 +585,7 @@ fn build_upload_pack_advertisement(manifest: &super::manifest::Manifest) -> Vec<
 /// error" behavior is gone — A1 detectability holds on the read side too.
 pub async fn info_refs(
     State(state): State<Arc<AppState>>,
-    auth: GitAuth,
+    GitReadAuth(auth): GitReadAuth,
     AxumPath(params): AxumPath<GitRepoParams>,
     Query(query): Query<InfoRefsQuery>,
 ) -> Result<Response, Response> {
@@ -785,7 +832,7 @@ fn decode_git_request_body(
 /// the tempdir lives only for the duration of this request.
 pub async fn upload_pack(
     State(state): State<Arc<AppState>>,
-    auth: GitAuth,
+    GitReadAuth(auth): GitReadAuth,
     headers: axum::http::HeaderMap,
     AxumPath(params): AxumPath<GitRepoParams>,
     body: Body,
